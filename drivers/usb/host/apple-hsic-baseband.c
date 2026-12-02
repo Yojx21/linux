@@ -47,6 +47,7 @@
 
 /* HSIC PHY registers (0x20c000050) */
 #define HSIC_PHY_CTRL			0x00
+#define HSIC_PHY_STS			0x04
 #define HSIC_PHY_CFG			0x08
 
 /* N69AP/N69uAP ADT baseband/config timing values (milliseconds) */
@@ -89,6 +90,7 @@ struct apple_hsic_bb {
 	struct work_struct boot_work;
 
 	bool hcd_added;
+	bool port_quiesced;
 	bool stopping;
 	u32 boot_count;
 	u32 dev_ready_irqs;
@@ -125,12 +127,17 @@ static void apple_hsic_bb_ensure_remap(struct apple_hsic_bb *bb)
 		writel(USBX_REMAP_TO_DRAM, bb->complex + USBX_EHCI1_REMAP);
 }
 
-static void apple_hsic_bb_phy_power_on(struct apple_hsic_bb *bb)
+static void apple_hsic_bb_ctl_enable(struct apple_hsic_bb *bb)
 {
 	/* AppleS5L8960XUSBEHCI::enableUSBControlClocks + cfg-incr */
 	writel(readl(bb->ctl + USB_CTL_CLK) & ~USB_CTL_CLK_GATE,
 	       bb->ctl + USB_CTL_CLK);
 	writel(bb->cfg_incr & 0xe00f, bb->ctl + USB_CTL_CFG_INCR);
+}
+
+static void apple_hsic_bb_phy_power_on(struct apple_hsic_bb *bb)
+{
+	apple_hsic_bb_ctl_enable(bb);
 
 	/* AppleS5L8960XUSBHSICPort power-up sequence */
 	writel(readl(bb->phy + HSIC_PHY_CTRL) | 0x3, bb->phy + HSIC_PHY_CTRL);
@@ -156,7 +163,7 @@ static int apple_hsic_bb_ehci_reset(struct usb_hcd *hcd)
 	int ret;
 
 	apple_hsic_bb_ensure_remap(bb);
-	apple_hsic_bb_phy_power_on(bb);
+	apple_hsic_bb_ctl_enable(bb);
 
 	ehci->caps = hcd->regs;
 	ret = ehci_setup(hcd);
@@ -166,10 +173,12 @@ static int apple_hsic_bb_ehci_reset(struct usb_hcd *hcd)
 	/*
 	 * AppleSynopsysUSBEHCI::powerUpHardware writes _hsicPortMask to +0xb0
 	 * (Synopsys INSNREG08). Re-apply after ehci_setup()'s CMD_RESET so root
-	 * port 1 stays routed to the HSIC0 PHY.
+	 * port 1 stays routed to the HSIC0 PHY, without glitching STROBE if active.
 	 */
 	writel(BIT(bb->port - 1), bb->ehci + EHCI_SYNOPSYS_INSNREG08);
-	apple_hsic_bb_phy_power_on(bb);
+	if ((readl(bb->phy + HSIC_PHY_CTRL) & 0x7) != 0 ||
+	    (bb->hsic_cfg && readl(bb->phy + HSIC_PHY_CFG) != bb->hsic_cfg))
+		apple_hsic_bb_phy_power_on(bb);
 
 	return 0;
 }
@@ -179,9 +188,13 @@ static int apple_hsic_bb_hub_control(struct usb_hcd *hcd, u16 typeReq,
 				     u16 wLength)
 {
 	struct apple_hsic_bb *bb = hcd_to_bb(hcd);
+	struct ehci_hcd *ehci = hcd_to_ehci(hcd);
 	unsigned int port = wIndex & 0xff;
-	unsigned int n_ports = HCS_N_PORTS(ehci_readl(hcd_to_ehci(hcd),
-						      &hcd_to_ehci(hcd)->caps->hcs_params));
+	unsigned int n_ports = HCS_N_PORTS(ehci_readl(ehci, &ehci->caps->hcs_params));
+	u32 __iomem *status_reg;
+	unsigned long flags;
+	u32 temp;
+	int ret;
 
 	if ((typeReq == GetPortStatus || typeReq == SetPortFeature ||
 	     typeReq == ClearPortFeature) && port != bb->port) {
@@ -195,7 +208,53 @@ static int apple_hsic_bb_hub_control(struct usb_hcd *hcd, u16 typeReq,
 		return 0;
 	}
 
-	return orig_hub_control(hcd, typeReq, wValue, wIndex, buf, wLength);
+	if (port == bb->port && typeReq == GetPortStatus &&
+	    READ_ONCE(bb->port_quiesced)) {
+		if (wLength < 4)
+			return -EINVAL;
+		memset(buf, 0, 4);
+		return 0;
+	}
+
+	if (port != bb->port)
+		return orig_hub_control(hcd, typeReq, wValue, wIndex, buf, wLength);
+
+	status_reg = &ehci->regs->port_status[port - 1];
+
+	/*
+	 * S8000 EHCI1 reports N_CC=1 in HCSPARAMS even though no OHCI
+	 * companion exists for the HSIC port, and HSIC idle/connect states can
+	 * look like K-state (PORT_USB11). Never allow PORT_OWNER handoff.
+	 */
+	if (typeReq == SetPortFeature && wValue == USB_PORT_FEAT_RESET) {
+		spin_lock_irqsave(&ehci->lock, flags);
+		temp = ehci_readl(ehci, status_reg);
+		if (temp & PORT_OWNER) {
+			temp = (temp & ~PORT_RWC_BITS) & ~PORT_OWNER;
+			ehci_writel(ehci, temp, status_reg);
+		}
+		if (!(temp & (PORT_SUSPEND | PORT_RESUME)) &&
+		    (temp & (PORT_PE | PORT_CONNECT)) == PORT_CONNECT &&
+		    PORT_USB11(temp)) {
+			temp &= ~(PORT_RWC_BITS | PORT_PE | PORT_OWNER);
+			temp |= PORT_RESET;
+			ehci->reset_done[port - 1] = jiffies + msecs_to_jiffies(50);
+			ehci_writel(ehci, temp, status_reg);
+			spin_unlock_irqrestore(&ehci->lock, flags);
+			return 0;
+		}
+		spin_unlock_irqrestore(&ehci->lock, flags);
+	}
+
+	ret = orig_hub_control(hcd, typeReq, wValue, wIndex, buf, wLength);
+
+	spin_lock_irqsave(&ehci->lock, flags);
+	temp = ehci_readl(ehci, status_reg);
+	if (temp & PORT_OWNER)
+		ehci_writel(ehci, (temp & ~PORT_RWC_BITS) & ~PORT_OWNER, status_reg);
+	spin_unlock_irqrestore(&ehci->lock, flags);
+
+	return ret;
 }
 
 struct find_modem_ctx {
@@ -245,6 +304,8 @@ static irqreturn_t apple_hsic_bb_dev_ready_isr(int irq, void *data)
 	struct apple_hsic_bb *bb = data;
 
 	bb->dev_ready_irqs++;
+	if (bb->hcd_added && !READ_ONCE(bb->port_quiesced))
+		usb_hcd_poll_rh_status(bb->hcd);
 	return IRQ_HANDLED;
 }
 
@@ -262,11 +323,13 @@ static irqreturn_t apple_hsic_bb_reset_det_isr(int irq, void *data)
  */
 static int apple_hsic_bb_bringup_locked(struct apple_hsic_bb *bb)
 {
+	struct ehci_hcd *ehci = hcd_to_ehci(bb->hcd);
 	int i, exton = -1, rstdet = -1, devrdy = 0;
 
 	if (bb->stopping)
 		return -ESHUTDOWN;
 
+	WRITE_ONCE(bb->port_quiesced, true);
 	bb->boot_count++;
 	bb->last_vid = 0;
 	bb->last_pid = 0;
@@ -293,8 +356,55 @@ static int apple_hsic_bb_bringup_locked(struct apple_hsic_bb *bb)
 	gpiod_set_value_cansleep(bb->bb_rst, 0);
 	msleep(10);
 
-	/* 3. Ensure EHCI1 + HSIC0 PHY HCD is registered and port 1 powered */
+	/* 3. AppleBasebandN61::powerCycleModemGated (250 ms) */
+	gpiod_set_value_cansleep(bb->radio_on, 1);
+	gpiod_set_value_cansleep(bb->bb_on, 0);
+	msleep(BB_POWER_CYCLE_DELAY_MS);
+	gpiod_set_value_cansleep(bb->bb_on, 1);
+	gpiod_set_value_cansleep(bb->radio_on, 0);
+	msleep(BB_PRE_RADIO_ON_SETTLE_MS);
+
+	/* 4. AppleBasebandPlatform::radioOnGated (500 ms high pulse) */
+	gpiod_set_value_cansleep(bb->radio_on, 1);
+	msleep(BB_RADIO_ON_PULSE_MS);
+	gpiod_set_value_cansleep(bb->radio_on, 0);
+
+	msleep(200);
+	for (i = 0; i < 25; i++) {
+		exton = bb->pmu_exton ? gpiod_get_value_cansleep(bb->pmu_exton) : -1;
+		rstdet = gpiod_get_value_cansleep(bb->reset_det);
+		if (rstdet == 0)
+			break;
+		msleep(20);
+	}
+	dev_info(bb->dev,
+		 "after radio_on (%d ms): pmu_exton=%d reset_det=%d coredump=%d\n",
+		 200 + i * 20, exton, rstdet, gpiod_get_value_cansleep(bb->coredump));
+
+	/* 5. Power 1.2V HSIC LDO (radioUsbOn) */
+	gpiod_set_value_cansleep(bb->bb_ldo, 1);
+	msleep(30);
+
+	/* 6. Bring up USB complex remap, EHCI1 HSIC port mux, and HSIC0 PHY */
 	apple_hsic_bb_ensure_remap(bb);
+	writel(BIT(bb->port - 1), bb->ehci + EHCI_SYNOPSYS_INSNREG08);
+	apple_hsic_bb_phy_power_on(bb);
+
+	/* 7. Assert hsic_ready & host_ready and wait for DEVICE_READY before HCD */
+	gpiod_set_value_cansleep(bb->hsic_ready, 1);
+	msleep(10);
+	gpiod_set_value_cansleep(bb->host_ready, 1);
+
+	for (i = 0; i < 100; i++) {
+		devrdy = gpiod_get_value_cansleep(bb->device_ready);
+		if (devrdy == 1)
+			break;
+		msleep(5);
+	}
+
+	WRITE_ONCE(bb->port_quiesced, false);
+
+	/* 8. Register EHCI1 HCD (or clear PORT_OWNER & re-poll root hub) */
 	if (!bb->hcd_added) {
 		int ret = usb_add_hcd(bb->hcd, bb->ehci_irq, IRQF_SHARED);
 
@@ -307,55 +417,52 @@ static int apple_hsic_bb_bringup_locked(struct apple_hsic_bb *bb)
 		device_wakeup_enable(bb->hcd->self.controller);
 		usb_disable_autosuspend(bb->hcd->self.root_hub);
 	} else {
-		writel(BIT(bb->port - 1), bb->ehci + EHCI_SYNOPSYS_INSNREG08);
-		apple_hsic_bb_phy_power_on(bb);
+		u32 __iomem *status_reg = &ehci->regs->port_status[bb->port - 1];
+		unsigned long flags;
+		u32 temp;
+
+		spin_lock_irqsave(&ehci->lock, flags);
+		temp = ehci_readl(ehci, status_reg);
+		if (temp & PORT_OWNER)
+			ehci_writel(ehci, (temp & ~PORT_RWC_BITS) & ~PORT_OWNER,
+				    status_reg);
+		spin_unlock_irqrestore(&ehci->lock, flags);
+		usb_hcd_poll_rh_status(bb->hcd);
 	}
 
-	/* 4. AppleBasebandN61::powerCycleModemGated (250 ms) */
-	gpiod_set_value_cansleep(bb->radio_on, 1);
-	gpiod_set_value_cansleep(bb->bb_on, 0);
-	msleep(BB_POWER_CYCLE_DELAY_MS);
-	gpiod_set_value_cansleep(bb->bb_on, 1);
-	gpiod_set_value_cansleep(bb->radio_on, 0);
-	msleep(BB_PRE_RADIO_ON_SETTLE_MS);
-
-	/* 5. AppleBasebandPlatform::radioOnGated (500 ms high pulse) */
-	gpiod_set_value_cansleep(bb->radio_on, 1);
-	msleep(BB_RADIO_ON_PULSE_MS);
-	gpiod_set_value_cansleep(bb->radio_on, 0);
-
-	for (i = 0; i < 50; i++) {
-		exton = bb->pmu_exton ? gpiod_get_value_cansleep(bb->pmu_exton) : -1;
-		rstdet = gpiod_get_value_cansleep(bb->reset_det);
-		if (exton == 1 && rstdet == 0)
-			break;
-		msleep(20);
-	}
-	dev_info(bb->dev,
-		 "after radio_on (%d ms): pmu_exton=%d reset_det=%d coredump=%d\n",
-		 i * 20, exton, rstdet, gpiod_get_value_cansleep(bb->coredump));
-
-	/* 6. Power 1.2V HSIC LDO (radioUsbOn) + assert hsic_ready & host_ready */
-	gpiod_set_value_cansleep(bb->bb_ldo, 1);
-	msleep(20);
-	gpiod_set_value_cansleep(bb->hsic_ready, 1);
-	msleep(10);
-	gpiod_set_value_cansleep(bb->host_ready, 1);
-
-	/* 7. Wait up to 4 s for DEVICE_READY and USB enumeration on EHCI1 */
-	for (i = 0; i < 80; i++) {
+	for (i = 0; i < 40; i++) {
 		devrdy = gpiod_get_value_cansleep(bb->device_ready);
 		if (apple_hsic_bb_check_usb(bb))
 			break;
 		msleep(50);
 	}
 
+	/*
+	 * If PBL pulsed DEVICE_READY while HCD was initializing, toggle
+	 * HOST_READY once while EHCI1 port 1 is powered with PORT_OWNER=0.
+	 */
+	if (!bb->last_vid) {
+		gpiod_set_value_cansleep(bb->host_ready, 0);
+		msleep(25);
+		gpiod_set_value_cansleep(bb->host_ready, 1);
+		usb_hcd_poll_rh_status(bb->hcd);
+
+		for (i = 0; i < 50; i++) {
+			devrdy = gpiod_get_value_cansleep(bb->device_ready);
+			if (apple_hsic_bb_check_usb(bb))
+				break;
+			msleep(50);
+		}
+	}
+
 	dev_info(bb->dev,
-		 "HSIC status: device_ready=%d (irqs=%u) portsc1=%#010x insn08=%#x phy=%#x/%#x usb=%04x:%04x\n",
+		 "HSIC status: device_ready=%d (irqs=%u) portsc1=%#010x usbsts=%#010x insn08=%#x phy=%#x/%#x/%#x usb=%04x:%04x\n",
 		 devrdy, bb->dev_ready_irqs,
 		 readl(bb->ehci + 0x54 + (bb->port - 1) * 4),
+		 ehci_readl(ehci, &ehci->regs->status),
 		 readl(bb->ehci + EHCI_SYNOPSYS_INSNREG08),
 		 readl(bb->phy + HSIC_PHY_CTRL),
+		 readl(bb->phy + HSIC_PHY_STS),
 		 readl(bb->phy + HSIC_PHY_CFG),
 		 bb->last_vid, bb->last_pid);
 
@@ -377,6 +484,7 @@ static ssize_t status_show(struct device *dev, struct device_attribute *attr,
 {
 	struct usb_hcd *hcd = dev_get_drvdata(dev);
 	struct apple_hsic_bb *bb = hcd_to_bb(hcd);
+	struct ehci_hcd *ehci = hcd_to_ehci(hcd);
 	int len;
 
 	mutex_lock(&bb->lock);
@@ -401,7 +509,8 @@ static ssize_t status_show(struct device *dev, struct device_attribute *attr,
 			 "usb_ctl=%#010x,%#010x\n"
 			 "ehci_insn08=%#010x\n"
 			 "ehci_portsc1=%#010x\n"
-			 "hsic_phy=%#010x,%#010x\n",
+			 "ehci_usbsts=%#010x\n"
+			 "hsic_phy=%#010x,%#010x,%#010x\n",
 			 bb->boot_count,
 			 bb->last_status,
 			 bb->last_vid, bb->last_pid,
@@ -422,7 +531,9 @@ static ssize_t status_show(struct device *dev, struct device_attribute *attr,
 			 readl(bb->ctl + USB_CTL_CFG_INCR),
 			 readl(bb->ehci + EHCI_SYNOPSYS_INSNREG08),
 			 readl(bb->ehci + 0x54 + (bb->port - 1) * 4),
+			 bb->hcd_added ? ehci_readl(ehci, &ehci->regs->status) : 0,
 			 readl(bb->phy + HSIC_PHY_CTRL),
+			 readl(bb->phy + HSIC_PHY_STS),
 			 readl(bb->phy + HSIC_PHY_CFG));
 	mutex_unlock(&bb->lock);
 
@@ -708,6 +819,8 @@ static int __init apple_hsic_bb_init(void)
 	ehci_init_driver(&apple_hsic_bb_hc_driver, &apple_hsic_bb_overrides);
 	orig_hub_control = apple_hsic_bb_hc_driver.hub_control;
 	apple_hsic_bb_hc_driver.hub_control = apple_hsic_bb_hub_control;
+	apple_hsic_bb_hc_driver.relinquish_port = NULL;
+	apple_hsic_bb_hc_driver.port_handed_over = NULL;
 
 	return platform_driver_register(&apple_hsic_bb_driver);
 }
