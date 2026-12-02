@@ -210,3 +210,42 @@
 	apple,always-on;
 	apple,manual-pm;
 };
+
+/*
+ * Unreserve D2255 PMIC GPIO lines 1 (pmu_exton), 2 (bb_on) and 14 (bb_ldo) in
+ * addition to 8 (Bluetooth) and 10 (Wi-Fi) for the MDM9625M baseband.
+ */
+&pmu_gpio {
+	gpio-reserved-ranges = <0 1>, <3 5>, <9 1>, <11 3>, <15 6>;
+};
+
+/*
+ * Qualcomm MDM9625M (ADT baseband,n41) on EHCI1 root port 1 over HSIC0 PHY,
+ * shared identically by N69 (S8003) and N69u (S8000).
+ */
+&usb_complex {
+	hsic-baseband@20c000050 {
+		compatible = "apple,n69-hsic-baseband";
+		reg = <0x2 0x0c000050 0x0 0x10>,
+		      <0x2 0x0c000010 0x0 0x8>,
+		      <0x2 0x0c400000 0x0 0x10000>;
+		reg-names = "phy", "ctl", "ehci";
+		interrupts = <AIC_IRQ 217 IRQ_TYPE_LEVEL_HIGH>;
+		power-domains = <&ps_hsic0_phy>;
+		apple,ehci-port = <1>;
+		apple,hsic-cfg = <0x1f7>;
+		apple,cfg-incr = <0xf>;
+		bb-on-gpios = <&pmu_gpio 2 GPIO_ACTIVE_HIGH>;
+		bb-ldo-gpios = <&pmu_gpio 14 GPIO_ACTIVE_HIGH>;
+		pmu-exton-gpios = <&pmu_gpio 1 GPIO_ACTIVE_HIGH>;
+		bb-rst-gpios = <&pinctrl_ap 72 GPIO_ACTIVE_HIGH>;
+		radio-on-gpios = <&pinctrl_ap 140 GPIO_ACTIVE_HIGH>;
+		reset-det-gpios = <&pinctrl_ap 121 GPIO_ACTIVE_HIGH>;
+		coredump-gpios = <&pinctrl_ap 147 GPIO_ACTIVE_HIGH>;
+		backpower-gpios = <&pinctrl_ap 90 GPIO_ACTIVE_HIGH>;
+		hsic-ready-gpios = <&pinctrl_ap 116 GPIO_ACTIVE_HIGH>;
+		host-ready-gpios = <&pinctrl_ap 120 GPIO_ACTIVE_HIGH>;
+		device-ready-gpios = <&pinctrl_ap 118 GPIO_ACTIVE_HIGH>;
+		time-sync-gpios = <&pinctrl_ap 119 GPIO_ACTIVE_HIGH>;
+	};
+};

@@ -433,7 +433,7 @@
 			status = "okay";
 		};
 
-		bus@20c000000 {
+		usb_complex: bus@20c000000 {
 			compatible = "apple,s8000-usb-complex", "apple,s5l8960x-usb-complex", "simple-pm-bus";
 			#address-cells = <2>;
 			#size-cells = <2>;
