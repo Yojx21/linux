@@ -1008,9 +1008,13 @@ static int apple_pmic_gpio_get_direction(struct gpio_chip *chip,
 		return ret;
 	if (value & info->function_mask)
 		return -EINVAL;
-	if (info->preserve_boot_direction)
-		return apple_pmic_gpio_is_boot_output(info, value) ?
-		       GPIO_LINE_DIRECTION_OUT : -EOPNOTSUPP;
+	if (info->preserve_boot_direction) {
+		if (apple_pmic_gpio_is_boot_output(info, value))
+			return GPIO_LINE_DIRECTION_OUT;
+		if (info->input_base && apple_pmic_gpio_is_input(info, value))
+			return GPIO_LINE_DIRECTION_IN;
+		return -EOPNOTSUPP;
+	}
 
 	if (apple_pmic_gpio_is_input(info, value))
 		return GPIO_LINE_DIRECTION_IN;
@@ -1030,8 +1034,15 @@ static int apple_pmic_gpio_direction_input(struct gpio_chip *chip,
 
 	if (info->input_only)
 		return 0;
-	if (info->preserve_boot_direction)
-		return -EOPNOTSUPP;
+	if (info->preserve_boot_direction) {
+		if (!info->input_base)
+			return -EOPNOTSUPP;
+		ret = regmap_read(gpio->regmap, info->config_reg(offset),
+				  &value);
+		if (ret)
+			return ret;
+		return apple_pmic_gpio_is_input(info, value) ? 0 : -EOPNOTSUPP;
+	}
 
 	/* As iOS: an input stays as it is, a mode change keeps bits 4:0. */
 	if (info->inputs_from_mode) {
@@ -1084,9 +1095,11 @@ static int apple_pmic_gpio_get(struct gpio_chip *chip, unsigned int offset)
 	if (ret)
 		return ret;
 	if (info->preserve_boot_direction) {
-		if (!apple_pmic_gpio_is_boot_output(info, value))
-			return -EOPNOTSUPP;
-		return !!(value & info->value_mask);
+		if (apple_pmic_gpio_is_boot_output(info, value))
+			return !!(value & info->value_mask);
+		if (info->input_base && apple_pmic_gpio_is_input(info, value))
+			goto read_input;
+		return -EOPNOTSUPP;
 	}
 	if ((value & info->direction_mask) == info->output_mode)
 		return !!(value & info->value_mask);
